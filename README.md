@@ -5,8 +5,8 @@ Draw directly on your screen in Omarchy. Hold **Left Option + Q** to point. Whil
 | Shortcut | Action |
 | --- | --- |
 | Left Option + Q | Point, or drag with the left mouse button to draw |
-| Left Option + S | Undo the last stroke |
-| Left Option + the key to the left of 1 | Clear all strokes |
+| Tap Left Option + ` (the key to the left of 1) | Undo the last stroke on release |
+| Hold Left Option + ` for half a second | Clear all strokes |
 
 Click the tray icon in the top bar to choose one of eight colors, set the brush width to 1, 3, 5, 9, or 13 px, change the autostart setting, or quit the app. The pointer dot reflects the selected brush color and width. New strokes use the selected width, which defaults to 5 px. Autostart is enabled by default, and changes take effect the next time you log in. You can also open the app from the launcher.
 

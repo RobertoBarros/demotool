@@ -1,3 +1,5 @@
+use std::time::{Duration, Instant};
+
 use anyhow::{Context, Result, anyhow};
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState, Region},
@@ -55,12 +57,14 @@ use crate::{
     settings::Settings,
 };
 
+const CLEAR_HOLD: Duration = Duration::from_millis(500);
+
 #[derive(Clone, Copy)]
 enum Shortcut {
     Draw,
     Stop,
-    Undo,
-    Clear,
+    Edit,
+    OptionReleased,
 }
 
 struct Overlay {
@@ -105,6 +109,7 @@ pub struct App {
     pub settings: Settings,
     pub exit: bool,
     drawing: Drawing,
+    edit_deadline: Option<Instant>,
     locked: bool,
     monitors: Vec<Monitor>,
     pointers: Vec<(WlSeat, WlPointer)>,
@@ -147,11 +152,21 @@ impl App {
             (
                 Shortcut::Stop,
                 "stop",
-                "Finalizar traço",
-                "Soltar Option + Q",
+                "Finalizar atalhos ao recarregar a configuração",
+                "",
             ),
-            (Shortcut::Undo, "undo", "Desfazer traço", "Option + S"),
-            (Shortcut::Clear, "clear", "Apagar desenho", "Option + `"),
+            (
+                Shortcut::Edit,
+                "edit",
+                "Desfazer traço ou segurar para apagar tudo",
+                "Option + `",
+            ),
+            (
+                Shortcut::OptionReleased,
+                "option-released",
+                "Finalizar atalhos ao soltar Option",
+                "Soltar Option esquerdo",
+            ),
         ]
         .map(|(action, id, description, trigger)| {
             shortcut_manager.register_shortcut(
@@ -172,6 +187,7 @@ impl App {
             settings,
             exit: false,
             drawing: Drawing::default(),
+            edit_deadline: None,
             locked: false,
             monitors: Vec::new(),
             pointers: Vec::new(),
@@ -231,9 +247,19 @@ impl App {
         })
     }
 
+    pub fn dispatch_timeout(&self) -> Option<Duration> {
+        self.edit_deadline
+            .map(|deadline| deadline.saturating_duration_since(Instant::now()))
+    }
+
     pub fn update(&mut self, qh: &QueueHandle<Self>) -> Result<()> {
         if let Some(error) = self.error.take() {
             return Err(error);
+        }
+
+        let now = Instant::now();
+        if self.edit_deadline.is_some_and(|deadline| now >= deadline) {
+            self.finish_edit_hold(now);
         }
 
         for index in 0..self.monitors.len() {
@@ -332,6 +358,18 @@ impl App {
         }
     }
 
+    fn finish_edit_hold(&mut self, now: Instant) {
+        if let Some(deadline) = self.edit_deadline.take() {
+            if now < deadline {
+                self.drawing.undo();
+            } else {
+                self.finish_hold();
+                self.drawing.clear();
+            }
+            self.redraw();
+        }
+    }
+
     fn canvas_for(&mut self, surface: &WlSurface) -> Option<&mut Monitor> {
         self.monitors.iter_mut().find(|monitor| {
             monitor
@@ -386,17 +424,21 @@ impl Dispatch<HyprlandGlobalShortcutV1, Shortcut> for App {
         use hyprland_global_shortcut_v1::Event::{Pressed, Released};
         match (shortcut, event) {
             (Shortcut::Draw, Pressed { .. }) => state.drawing.start(state.settings.brush),
-            (Shortcut::Draw, Released { .. })
-            | (Shortcut::Stop, Pressed { .. } | Released { .. }) => state.finish_hold(),
-            (Shortcut::Undo, Pressed { .. }) => {
-                state.drawing.undo();
-                state.redraw();
-            }
-            (Shortcut::Clear, Pressed { .. }) => {
+            (Shortcut::Draw, Released { .. }) => state.finish_hold(),
+            (Shortcut::Stop, Pressed { .. } | Released { .. }) => {
                 state.finish_hold();
-                state.drawing.clear();
-                state.redraw();
+                state.edit_deadline = None;
             }
+            (Shortcut::OptionReleased, Pressed { .. } | Released { .. }) => {
+                state.finish_hold();
+                state.finish_edit_hold(Instant::now());
+            }
+            (Shortcut::Edit, Pressed { .. }) => {
+                state
+                    .edit_deadline
+                    .get_or_insert_with(|| Instant::now() + CLEAR_HOLD);
+            }
+            (Shortcut::Edit, Released { .. }) => state.finish_edit_hold(Instant::now()),
             _ => (),
         }
     }
@@ -415,6 +457,7 @@ impl Dispatch<HyprlandLockNotificationV1, ()> for App {
         match event {
             Locked => {
                 state.finish_hold();
+                state.edit_deadline = None;
                 state.locked = true;
             }
             Unlocked => state.locked = false,
