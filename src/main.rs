@@ -81,7 +81,8 @@ fn run() -> Result<()> {
         .insert_source(receiver, move |event, _, app| {
             let mut settings = app.settings;
             match event {
-                channel::Event::Msg(Command::Color(color)) => settings.color = color,
+                channel::Event::Msg(Command::Color(color)) => settings.brush.color = color,
+                channel::Event::Msg(Command::BrushSize(size)) => settings.brush.size = size,
                 channel::Event::Msg(Command::Autostart) => settings.autostart = !settings.autostart,
                 channel::Event::Msg(Command::Quit) | channel::Event::Closed => {
                     app.exit = true;

@@ -45,20 +45,59 @@ impl Color {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BrushSize {
+    ExtraThin,
+    Thin,
+    #[default]
+    Medium,
+    Thick,
+    ExtraThick,
+}
+
+impl BrushSize {
+    pub const ALL: [Self; 5] = [
+        Self::ExtraThin,
+        Self::Thin,
+        Self::Medium,
+        Self::Thick,
+        Self::ExtraThick,
+    ];
+
+    pub fn width(self) -> u8 {
+        match self {
+            Self::ExtraThin => 1,
+            Self::Thin => 3,
+            Self::Medium => 5,
+            Self::Thick => 9,
+            Self::ExtraThick => 13,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(default)]
+pub struct Brush {
+    pub color: Color,
+    #[serde(rename = "brush-size")]
+    pub size: BrushSize,
+}
+
 struct Segment {
     screen: Screen,
     points: Vec<Point>,
 }
 
 struct Stroke {
-    color: Color,
+    brush: Brush,
     segments: Vec<Segment>,
 }
 
 #[derive(Default)]
 pub struct Drawing {
     history: Vec<Stroke>,
-    active_color: Option<Color>,
+    active_brush: Option<Brush>,
     stroke: Option<Stroke>,
     pointer: Option<(Screen, Point)>,
     continue_segment: bool,
@@ -66,16 +105,16 @@ pub struct Drawing {
 
 impl Drawing {
     pub fn active(&self) -> bool {
-        self.active_color.is_some()
+        self.active_brush.is_some()
     }
 
-    pub fn start(&mut self, color: Color) {
-        self.active_color.get_or_insert(color);
+    pub fn start(&mut self, brush: Brush) {
+        self.active_brush.get_or_insert(brush);
     }
 
-    pub fn set_brush_color(&mut self, color: Color) {
-        if let Some(active) = &mut self.active_color {
-            *active = color;
+    pub fn set_brush(&mut self, brush: Brush) {
+        if let Some(active) = &mut self.active_brush {
+            *active = brush;
         }
     }
 
@@ -88,9 +127,9 @@ impl Drawing {
 
     pub fn draw_button(&mut self, pressed: bool) {
         if pressed {
-            if let Some(color) = self.active_color {
+            if let Some(brush) = self.active_brush {
                 self.stroke.get_or_insert_with(|| Stroke {
-                    color,
+                    brush,
                     segments: Vec::new(),
                 });
             }
@@ -140,7 +179,7 @@ impl Drawing {
 
     pub fn finish(&mut self) {
         self.finish_stroke();
-        self.active_color = None;
+        self.active_brush = None;
         self.pointer = None;
     }
 
@@ -171,18 +210,18 @@ impl Drawing {
         self.history.retain(|stroke| !stroke.segments.is_empty());
     }
 
-    pub fn pointer(&self, screen: Screen) -> Option<(Point, Color)> {
-        let color = self.active_color?;
+    pub fn pointer(&self, screen: Screen) -> Option<(Point, Brush)> {
+        let brush = self.active_brush?;
         self.pointer
             .filter(|(id, _)| *id == screen)
-            .map(|(_, point)| (point, color))
+            .map(|(_, point)| (point, brush))
     }
 
     pub fn pointer_screen(&self) -> Option<Screen> {
         self.pointer.map(|(screen, _)| screen)
     }
 
-    pub fn strokes(&self, screen: Screen) -> impl Iterator<Item = (Color, &[Point])> {
+    pub fn strokes(&self, screen: Screen) -> impl Iterator<Item = (Brush, &[Point])> {
         self.history
             .iter()
             .chain(self.stroke.iter())
@@ -191,7 +230,7 @@ impl Drawing {
                     .segments
                     .iter()
                     .filter(move |segment| segment.screen == screen)
-                    .map(move |segment| (stroke.color, segment.points.as_slice()))
+                    .map(move |segment| (stroke.brush, segment.points.as_slice()))
             })
     }
 
@@ -203,6 +242,13 @@ impl Drawing {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn brush(color: Color) -> Brush {
+        Brush {
+            color,
+            ..Brush::default()
+        }
+    }
 
     fn move_once(drawing: &mut Drawing, screen: Screen) {
         drawing.enter(screen, Point(2.0, 2.0));
@@ -218,10 +264,13 @@ mod tests {
     #[test]
     fn moving_with_the_shortcut_alone_only_moves_the_pointer() {
         let mut drawing = Drawing::default();
-        drawing.start(Color::Orange);
+        drawing.start(brush(Color::Orange));
         move_once(&mut drawing, 1);
 
-        assert_eq!(drawing.pointer(1), Some((Point(6.0, 3.0), Color::Orange)));
+        assert_eq!(
+            drawing.pointer(1),
+            Some((Point(6.0, 3.0), brush(Color::Orange)))
+        );
         assert_eq!(drawing.strokes(1).count(), 0);
         drawing.finish();
         assert!(!drawing.visible(1));
@@ -230,14 +279,17 @@ mod tests {
     #[test]
     fn hold_without_motion_does_not_add_an_undo_step() {
         let mut drawing = Drawing::default();
-        drawing.start(Color::Orange);
+        drawing.start(brush(Color::Orange));
         drag_once(&mut drawing, 1);
         drawing.finish();
-        drawing.start(Color::Blue);
+        drawing.start(brush(Color::Blue));
         drawing.enter(1, Point(10.0, 10.0));
         drawing.draw_button(true);
         drawing.draw_button(false);
-        assert_eq!(drawing.pointer(1), Some((Point(10.0, 10.0), Color::Blue)));
+        assert_eq!(
+            drawing.pointer(1),
+            Some((Point(10.0, 10.0), brush(Color::Blue)))
+        );
         drawing.finish();
         assert_eq!(drawing.pointer(1), None);
         drawing.undo();
@@ -247,10 +299,10 @@ mod tests {
     #[test]
     fn undo_removes_one_drag_across_all_screens() {
         let mut drawing = Drawing::default();
-        drawing.start(Color::Orange);
+        drawing.start(brush(Color::Orange));
         drag_once(&mut drawing, 1);
         drawing.finish();
-        drawing.start(Color::Blue);
+        drawing.start(brush(Color::Blue));
         drawing.draw_button(true);
         move_once(&mut drawing, 1);
         drawing.leave();
@@ -260,7 +312,7 @@ mod tests {
         assert_eq!(drawing.strokes(2).count(), 1);
         drawing.undo();
         assert_eq!(
-            drawing.strokes(1).next().map(|(color, _)| color),
+            drawing.strokes(1).next().map(|(brush, _)| brush.color),
             Some(Color::Orange)
         );
         assert!(!drawing.visible(2));
@@ -272,17 +324,17 @@ mod tests {
     #[test]
     fn clear_during_drawing_waits_for_the_next_hold() {
         let mut drawing = Drawing::default();
-        drawing.start(Color::Orange);
+        drawing.start(brush(Color::Orange));
         drag_once(&mut drawing, 1);
         drawing.finish();
-        drawing.start(Color::Orange);
+        drawing.start(brush(Color::Orange));
         drawing.draw_button(true);
         move_once(&mut drawing, 1);
         drawing.clear();
         drawing.motion(1, Point(8.0, 8.0));
         drawing.finish();
         assert!(!drawing.visible(1));
-        drawing.start(Color::Orange);
+        drawing.start(brush(Color::Orange));
         move_once(&mut drawing, 1);
         assert_eq!(drawing.strokes(1).count(), 0);
         drag_once(&mut drawing, 1);
@@ -292,7 +344,7 @@ mod tests {
     #[test]
     fn unplugging_a_screen_finishes_the_hold_and_preserves_other_screens() {
         let mut drawing = Drawing::default();
-        drawing.start(Color::Blue);
+        drawing.start(brush(Color::Blue));
         drawing.draw_button(true);
         move_once(&mut drawing, 1);
         drawing.leave();
@@ -302,7 +354,7 @@ mod tests {
         assert!(!drawing.active());
         assert!(!drawing.visible(2));
         assert_eq!(
-            drawing.strokes(1).next().map(|(color, _)| color),
+            drawing.strokes(1).next().map(|(brush, _)| brush.color),
             Some(Color::Blue)
         );
         drawing.undo();
@@ -312,7 +364,7 @@ mod tests {
     #[test]
     fn each_drag_has_its_own_undo_step_during_the_same_shortcut_hold() {
         let mut drawing = Drawing::default();
-        drawing.start(Color::Orange);
+        drawing.start(brush(Color::Orange));
         drawing.enter(1, Point(0.0, 0.0));
         drawing.draw_button(true);
         drawing.motion(1, Point(1.0, 0.0));
@@ -336,7 +388,10 @@ mod tests {
             Some([Point(0.0, 0.0), Point(1.0, 0.0)].as_slice())
         );
         assert_eq!(drawing.strokes(1).count(), 1);
-        assert_eq!(drawing.pointer(1), Some((Point(5.0, 0.0), Color::Orange)));
+        assert_eq!(
+            drawing.pointer(1),
+            Some((Point(5.0, 0.0), brush(Color::Orange)))
+        );
         drawing.finish();
         drawing.undo();
         assert!(!drawing.visible(1));
