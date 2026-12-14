@@ -9,15 +9,14 @@ local function shortcut(key, id, description)
 end
 
 shortcut("Q", "draw", "demotool: apontar e desenhar com o botão esquerdo")
-shortcut("S", "undo", "demotool: desfazer traço")
 -- Use the physical key to the left of 1, including on layouts with dead keys.
-shortcut("code:49", "clear", "demotool: apagar desenho")
+shortcut("code:49", "edit", "demotool: desfazer traço ou segurar para apagar tudo")
 
--- The native draw shortcut releases with Q. End it on left Option release too.
+-- Native shortcuts release with their main key. End them on left Option release too.
 local left_alt = 64 -- XKB keycode for the physical left Alt.
 hl.on("input.keyboard.key", function(key, _, state)
   if state == 0 and key == left_alt then
-    hl.dispatch(hl.dsp.global("demotool:stop"))
+    hl.dispatch(hl.dsp.global("demotool:option-released"))
   end
 end)
 

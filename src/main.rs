@@ -26,7 +26,7 @@ fn run() -> Result<()> {
         [arg] if arg == "--autostart" => true,
         [arg] if arg == "--help" || arg == "-h" => {
             println!(
-                "demotool [--autostart]\n\nSegure Option esquerdo + Q para apontar e arraste com o botão esquerdo para desenhar.\nOption esquerdo + S desfaz. Option esquerdo + ` (à esquerda do 1) apaga."
+                "demotool [--autostart]\n\nSegure Option esquerdo + Q para apontar e arraste com o botão esquerdo para desenhar.\nToque Option esquerdo + ` (à esquerda do 1) para desfazer. Segure por meio segundo para apagar tudo."
             );
             return Ok(());
         }
@@ -109,7 +109,7 @@ fn run() -> Result<()> {
     result.map_err(|e| anyhow::anyhow!("menu da bandeja: {}", e.error))?;
 
     while !app.exit {
-        event_loop.dispatch(None, &mut app)?;
+        event_loop.dispatch(app.dispatch_timeout(), &mut app)?;
         if !app.exit {
             app.update(&qh)?;
         }
