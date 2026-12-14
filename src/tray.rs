@@ -6,13 +6,14 @@ use ksni::{
 use tiny_skia::{Pixmap, Transform};
 
 use crate::{
-    drawing::{Color, Point},
+    drawing::{Brush, BrushSize, Color, Point},
     paint,
     settings::Settings,
 };
 
 pub enum Command {
     Color(Color),
+    BrushSize(BrushSize),
     Autostart,
     Quit,
 }
@@ -34,7 +35,10 @@ impl DemoTray {
                 paint::dot(
                     &mut pixmap.as_mut(),
                     Point(10.0, 10.0),
-                    color,
+                    Brush {
+                        color,
+                        ..Brush::default()
+                    },
                     Transform::identity(),
                     false,
                 );
@@ -49,7 +53,7 @@ impl DemoTray {
         paint::dot(
             &mut pixmap.as_mut(),
             Point(8.0, 8.0),
-            Color::Orange,
+            Brush::default(),
             Transform::from_scale(2.0, 2.0),
             false,
         );
@@ -100,7 +104,11 @@ impl Tray for DemoTray {
     fn menu(&self) -> Vec<MenuItem<Self>> {
         let selected = Color::ALL
             .iter()
-            .position(|&color| color == self.settings.color)
+            .position(|&color| color == self.settings.brush.color)
+            .unwrap_or(0);
+        let selected_size = BrushSize::ALL
+            .iter()
+            .position(|&size| size == self.settings.brush.size)
             .unwrap_or(0);
         let mut palette = vec![
             RadioGroup {
@@ -127,6 +135,27 @@ impl Tray for DemoTray {
             SubMenu {
                 label: "Cor do pincel".into(),
                 submenu: palette,
+                ..SubMenu::default()
+            }
+            .into(),
+            SubMenu {
+                label: "Espessura do pincel".into(),
+                submenu: vec![
+                    RadioGroup {
+                        selected: selected_size,
+                        options: BrushSize::ALL
+                            .iter()
+                            .map(|size| RadioItem {
+                                label: format!("{} px", size.width()),
+                                ..RadioItem::default()
+                            })
+                            .collect(),
+                        select: Box::new(|tray: &mut Self, index| {
+                            let _ = tray.sender.send(Command::BrushSize(BrushSize::ALL[index]));
+                        }),
+                    }
+                    .into(),
+                ],
                 ..SubMenu::default()
             }
             .into(),

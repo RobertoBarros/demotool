@@ -7,19 +7,20 @@ use std::{
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::drawing::Color;
+use crate::drawing::Brush;
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
 pub struct Settings {
-    pub color: Color,
+    #[serde(flatten)]
+    pub brush: Brush,
     pub autostart: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            color: Color::Orange,
+            brush: Brush::default(),
             autostart: true,
         }
     }
@@ -65,20 +66,24 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::drawing::{BrushSize, Color};
 
     #[test]
-    fn preferences_use_defaults_and_persist_both_values() -> Result<()> {
+    fn preferences_use_defaults_and_persist() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("demotool/config.toml");
         assert_eq!(
             Settings::load(&path)?,
             Settings {
-                color: Color::Orange,
+                brush: Brush::default(),
                 autostart: true
             }
         );
         let settings = Settings {
-            color: Color::Cyan,
+            brush: Brush {
+                color: Color::Cyan,
+                size: BrushSize::Thick,
+            },
             autostart: false,
         };
         settings.save(&path)?;
@@ -87,10 +92,29 @@ mod tests {
         assert_eq!(
             Settings::load(&path)?,
             Settings {
-                color: Color::Blue,
+                brush: Brush {
+                    color: Color::Blue,
+                    size: BrushSize::Medium,
+                },
                 autostart: true
             }
         );
+        Ok(())
+    }
+
+    #[test]
+    fn brush_size_survives_saving_preferences() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("config.toml");
+        for size in ["extra-thin", "thin", "medium", "thick", "extra-thick"] {
+            fs::write(&path, format!("brush-size = \"{size}\""))?;
+            Settings::load(&path)?.save(&path)?;
+            let saved: toml::Table = toml::from_str(&fs::read_to_string(&path)?)?;
+            assert_eq!(
+                saved.get("brush-size").and_then(toml::Value::as_str),
+                Some(size)
+            );
+        }
         Ok(())
     }
 }

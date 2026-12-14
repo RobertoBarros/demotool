@@ -308,8 +308,8 @@ impl App {
     }
 
     pub fn apply_settings(&mut self, settings: Settings) {
-        if self.settings.color != settings.color {
-            self.drawing.set_brush_color(settings.color);
+        if self.settings.brush != settings.brush {
+            self.drawing.set_brush(settings.brush);
             self.redraw();
         }
         self.settings = settings;
@@ -385,7 +385,7 @@ impl Dispatch<HyprlandGlobalShortcutV1, Shortcut> for App {
         }
         use hyprland_global_shortcut_v1::Event::{Pressed, Released};
         match (shortcut, event) {
-            (Shortcut::Draw, Pressed { .. }) => state.drawing.start(state.settings.color),
+            (Shortcut::Draw, Pressed { .. }) => state.drawing.start(state.settings.brush),
             (Shortcut::Draw, Released { .. })
             | (Shortcut::Stop, Pressed { .. } | Released { .. }) => state.finish_hold(),
             (Shortcut::Undo, Pressed { .. }) => {
