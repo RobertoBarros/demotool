@@ -1,0 +1,106 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+project="$(cd -- "$(dirname -- "$0")/.." && pwd)"
+data_dir="${XDG_DATA_HOME:-$HOME/.local/share}"
+config_dir="${XDG_CONFIG_HOME:-$HOME/.config}"
+bin="$HOME/.local/bin/demotool"
+bindings="$config_dir/hypr/bindings.lua"
+shell_config="$config_dir/omarchy/shell.json"
+test -f "$bindings" && test -f "$shell_config" || {
+  echo 'A instalação requer a configuração Lua do Hyprland e a barra do Omarchy.' >&2
+  exit 1
+}
+
+cargo build --manifest-path "$project/Cargo.toml" --target-dir "$project/target" --release --locked
+install -Dm755 "$project/target/release/demotool" "$bin"
+install -Dm644 "$project/integration/hyprland.lua" "$config_dir/hypr/demotool.lua"
+install -Dm644 "$project/integration/demotool.svg" "$data_dir/icons/hicolor/scalable/apps/demotool.svg"
+install -d "$data_dir/applications" "$config_dir/autostart"
+
+for entry in "$data_dir/applications/demotool.desktop" "$config_dir/autostart/demotool.desktop"; do
+  args=
+  if [[ "$entry" == "$config_dir/autostart/"* ]]; then
+    args=' --autostart'
+  fi
+  cat > "$entry" <<DESKTOP
+[Desktop Entry]
+Type=Application
+Name=demotool
+Comment=Desenhe sobre a tela durante demonstrações
+Exec="$bin"$args
+Icon=demotool
+Terminal=false
+Categories=Utility;
+DESKTOP
+done
+
+python3 - "$bindings" "$shell_config" "${XDG_STATE_HOME:-$HOME/.local/state}/demotool" <<'PYTHON'
+import json
+from pathlib import Path
+import re
+import shutil
+import sys
+import tempfile
+
+bindings, shell_config, state = map(Path, sys.argv[1:])
+original_bindings = bindings.read_text()
+original_shell = shell_config.read_text()
+entry = 'require("hypr.demotool")'
+new_bindings = original_bindings
+if not re.search(r'^\s*require\(["\']hypr\.demotool["\']\)', original_bindings, re.M):
+    new_bindings = original_bindings.rstrip("\n") + "\n\n" + entry + "\n"
+
+expected = json.loads(original_shell)
+layout = expected["bar"]["layout"]
+tray, = (item for group in layout.values() for item in group if item.get("id") == "omarchy.tray")
+new_shell = original_shell
+if "demotool" not in tray.get("pinned", []):
+    match, = re.finditer(r'\{\s*"id"\s*:\s*"omarchy\.tray"(?:[^"{}]|"(?:[^"\\]|\\.)*")*\}', original_shell)
+    obj = match.group()
+    if "pinned" in tray:
+        new_obj, count = re.subn(
+            r'("pinned"\s*:\s*\[)(\s*)(?=\]|")',
+            lambda m: m[1] + m[2] + '"demotool"' + ("," + m[2] if tray["pinned"] else ""),
+            obj,
+            count=1,
+        )
+        assert count == 1
+    else:
+        new_obj, count = re.subn(r'("id"\s*:\s*"omarchy\.tray")', r'\1, "pinned": ["demotool"]', obj, count=1)
+        assert count == 1
+    tray.setdefault("pinned", []).insert(0, "demotool")
+    new_shell = original_shell[:match.start()] + new_obj + original_shell[match.end():]
+    if json.loads(new_shell) != expected:
+        raise ValueError("A instalação alteraria outras configurações da barra.")
+
+changes = [(path, original, updated) for path, original, updated in [
+    (bindings, original_bindings, new_bindings),
+    (shell_config, original_shell, new_shell),
+] if original != updated]
+
+if changes:
+    state.mkdir(parents=True, exist_ok=True)
+    backups = Path(tempfile.mkdtemp(prefix="install-backup-", dir=state))
+    for path, original, updated in changes:
+        if path.read_text() != original:
+            raise RuntimeError(f"{path} foi modificado durante a instalação. Execute novamente.")
+        shutil.copy2(path, backups / path.name)
+        with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as temp:
+            temp.write(updated)
+        new_path = Path(temp.name)
+        new_path.chmod(path.stat().st_mode & 0o777)
+        new_path.replace(path.resolve())
+    print(f"Cópias da configuração anterior em {backups}")
+PYTHON
+
+hyprctl reload
+errors="$(hyprctl configerrors)"
+if [[ -n "$errors" ]]; then
+  printf '%s\n' "$errors" >&2
+  exit 1
+fi
+if [[ -n "${WAYLAND_DISPLAY:-}" ]]; then
+  systemctl --user daemon-reload
+  systemctl --user start app-demotool@autostart.service
+fi

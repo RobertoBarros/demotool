@@ -1,0 +1,18 @@
+[package]
+name = "demotool"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1"
+calloop = "0.14"
+calloop-wayland-source = "0.4"
+ksni = { version = "0.3", default-features = false, features = ["blocking", "async-io"] }
+serde = { version = "1", features = ["derive"] }
+smithay-client-toolkit = { version = "0.20", default-features = false }
+tempfile = "3"
+tiny-skia = "0.12"
+toml = "1"
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+wayland-protocols-hyprland = { version = "1.2", features = ["client"] }
