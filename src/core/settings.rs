@@ -1,13 +1,13 @@
 use std::{
     fs,
     io::{self, Write},
-    path::{Path, PathBuf},
+    path::Path,
 };
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::drawing::Brush;
+use crate::core::drawing::Brush;
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
@@ -27,17 +27,6 @@ impl Default for Settings {
 }
 
 impl Settings {
-    pub fn path() -> Result<PathBuf> {
-        let base = std::env::var_os("XDG_CONFIG_HOME")
-            .filter(|value| Path::new(value).is_absolute())
-            .or_else(|| {
-                std::env::var_os("HOME")
-                    .map(|home| Path::new(&home).join(".config").into_os_string())
-            })
-            .context("diretório de configuração indisponível")?;
-        Ok(Path::new(&base).join("demotool/config.toml"))
-    }
-
     pub fn load(path: &Path) -> Result<Self> {
         match fs::read_to_string(path) {
             Ok(text) => toml::from_str(&text)
@@ -66,7 +55,7 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::drawing::{BrushSize, Color};
+    use crate::core::drawing::{BrushSize, Color};
 
     #[test]
     fn preferences_use_defaults_and_persist() -> Result<()> {

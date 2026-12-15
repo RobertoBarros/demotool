@@ -15,8 +15,10 @@ use objc2_foundation::{NSNumber, NSRect, NSString};
 use objc2_quartz_core::{CALayer, CATransaction};
 use tiny_skia::{PixmapMut, Transform};
 
-use crate::{
+use demotool::core::{
+    app::{DirtyScreens, Session},
     drawing::{Drawing, Point, Screen},
+    geometry::{ScreenRect, locate_point},
     paint,
 };
 
@@ -260,12 +262,11 @@ impl OverlayManager {
             monitors: Vec::new(),
             color_space,
         };
-        let mut empty = Drawing::default();
-        manager.sync_screens(mtm, &mut empty);
+        let _ = manager.sync_screens(mtm);
         manager
     }
 
-    pub fn sync_screens(&mut self, mtm: MainThreadMarker, drawing: &mut Drawing) {
+    pub fn sync_screens(&mut self, mtm: MainThreadMarker) -> Vec<Screen> {
         let screens = current_screens(mtm);
         let active_ids: Vec<Screen> = screens.iter().map(|s| s.screen).collect();
 
@@ -275,9 +276,6 @@ impl OverlayManager {
             .map(|m| m.screen)
             .filter(|id| !active_ids.contains(id))
             .collect();
-        for screen in removed {
-            drawing.remove_screen(screen);
-        }
         self.monitors.retain(|m| active_ids.contains(&m.screen));
 
         for desc in screens {
@@ -287,18 +285,12 @@ impl OverlayManager {
                 self.monitors.push(Monitor::new(mtm, desc));
             }
         }
+        removed
     }
 
-    pub fn mark_all_dirty(&mut self) {
+    pub fn mark_dirty(&mut self, dirty: DirtyScreens) {
         for mon in &mut self.monitors {
-            mon.dirty = true;
-        }
-    }
-
-    pub fn mark_dirty_screens(&mut self, a: Option<Screen>, b: Option<Screen>) {
-        for mon in &mut self.monitors {
-            let screen = Some(mon.screen);
-            mon.dirty |= a == screen || b == screen;
+            mon.dirty |= dirty.includes(mon.screen);
         }
     }
 
@@ -307,22 +299,38 @@ impl OverlayManager {
     }
 
     pub fn locate(&self, global_quartz: CGPoint) -> Option<(Screen, Point)> {
-        locate_on_screens(
-            self.monitors.iter().map(|m| (m.screen, m.quartz_bounds)),
-            global_quartz,
+        locate_point(
+            self.monitors.iter().map(|m| {
+                (
+                    m.screen,
+                    ScreenRect::new(
+                        m.quartz_bounds.origin.x,
+                        m.quartz_bounds.origin.y,
+                        m.quartz_bounds.size.width,
+                        m.quartz_bounds.size.height,
+                    ),
+                )
+            }),
+            global_quartz.x,
+            global_quartz.y,
         )
     }
 
-    pub fn flush(&mut self, drawing: &Drawing, locked: bool) {
+    pub fn flush(&mut self, session: &Session) {
         for mon in &mut self.monitors {
-            let visible = !locked && drawing.visible(mon.screen);
-            if !visible {
+            if !session.screen_visible(mon.screen) {
                 mon.hide();
                 continue;
             }
             if !mon.shown || mon.dirty {
-                mon.render(drawing, &self.color_space);
+                mon.render(session.drawing(), &self.color_space);
             }
+        }
+    }
+
+    pub fn hide_all(&mut self) {
+        for mon in &mut self.monitors {
+            mon.hide();
         }
     }
 }
@@ -354,69 +362,13 @@ fn current_screens(mtm: MainThreadMarker) -> Vec<ScreenDesc> {
     result
 }
 
-fn locate_on_screens(
-    screens: impl IntoIterator<Item = (Screen, CGRect)>,
-    global: CGPoint,
-) -> Option<(Screen, Point)> {
-    let mut best: Option<(Screen, CGRect, f64)> = None;
-    for (screen, bounds) in screens {
-        let min_x = bounds.origin.x;
-        let min_y = bounds.origin.y;
-        let max_x = min_x + bounds.size.width;
-        let max_y = min_y + bounds.size.height;
-        if global.x >= min_x && global.x < max_x && global.y >= min_y && global.y < max_y {
-            return Some((screen, Point((global.x - min_x) as f32, (global.y - min_y) as f32)));
-        }
-        let cx = global.x.clamp(min_x, max_x);
-        let cy = global.y.clamp(min_y, max_y);
-        let dist_sq = (global.x - cx).powi(2) + (global.y - cy).powi(2);
-        if best.is_none_or(|(_, _, best_dist)| dist_sq < best_dist) {
-            best = Some((screen, bounds, dist_sq));
-        }
-    }
-    best.map(|(screen, bounds, _)| {
-        let x = (global.x - bounds.origin.x).clamp(0.0, bounds.size.width) as f32;
-        let y = (global.y - bounds.origin.y).clamp(0.0, bounds.size.height) as f32;
-        (screen, Point(x, y))
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use objc2_core_foundation::CGSize;
-
-    #[test]
-    fn locates_points_across_multiple_displays_including_negative_origins() {
-        let screens = [
-            (
-                1,
-                CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(1440.0, 900.0)),
-            ),
-            (
-                2,
-                CGRect::new(CGPoint::new(-1920.0, -100.0), CGSize::new(1920.0, 1080.0)),
-            ),
-        ];
-
-        assert_eq!(
-            locate_on_screens(screens, CGPoint::new(200.0, 300.0)),
-            Some((1, Point(200.0, 300.0)))
-        );
-        assert_eq!(
-            locate_on_screens(screens, CGPoint::new(-100.0, 50.0)),
-            Some((2, Point(1820.0, 150.0)))
-        );
-        // Rightmost pixel edge clamps cleanly onto the primary screen.
-        assert_eq!(
-            locate_on_screens(screens, CGPoint::new(1440.0, 900.0)),
-            Some((1, Point(1440.0, 900.0)))
-        );
-    }
 
     #[test]
     fn renders_retina_bgra_cgimage_matching_paint_layout() {
-        use crate::drawing::{Brush, Color};
+        use demotool::core::drawing::{Brush, Color};
 
         let mut drawing = Drawing::default();
         drawing.start(Brush {

@@ -1,5 +1,7 @@
 # demotool
 
+- Keep all OS-agnostic logic (drawing domain, `tiny-skia` rendering and icons, settings TOML persistence, multi-monitor geometry, and `Session` state machine/menu rules) in `src/core/` exposed via `src/lib.rs`, so platform backends cannot leak into core and future OSes (e.g., Windows) only implement a shell under `src/platform/<os>/`.
+- Keep OS-specific backends under `src/platform/<os>/` (`omarchy`, `macos`) behind the uniform `src/platform/mod.rs` contract (`help_text`, `config_path`, `run`) and shared `InstanceLock`, and keep OS-specific installers under `integration/<os>/` dispatched by `integration/install`.
 - On Linux (Omarchy), use Rust with Smithay Client Toolkit and the Hyprland global shortcut and lock protocols for Wayland event handling.
 - On Linux, keep pointer capture in temporary input layers and drawing in pass-through canvas layers so releasing the chord restores mouse interaction immediately.
 - On Linux, use ksni for the native Omarchy tray menu. The Wayland loop owns drawing and preferences.

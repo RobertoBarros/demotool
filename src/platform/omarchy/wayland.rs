@@ -1,4 +1,7 @@
-use std::time::{Duration, Instant};
+use std::{
+    path::Path,
+    time::{Duration, Instant},
+};
 
 use anyhow::{Context, Result, anyhow};
 use smithay_client_toolkit::{
@@ -51,13 +54,12 @@ use wayland_protocols_hyprland::{
     },
 };
 
-use crate::{
-    drawing::{Drawing, Point, Screen},
+use demotool::core::{
+    app::{DirtyScreens, MenuCommand, MenuResult, Session},
+    drawing::{Point, Screen},
     paint,
     settings::Settings,
 };
-
-const CLEAR_HOLD: Duration = Duration::from_millis(500);
 
 #[derive(Clone, Copy)]
 enum Shortcut {
@@ -106,11 +108,8 @@ impl Monitor {
 }
 
 pub struct App {
-    pub settings: Settings,
     pub exit: bool,
-    drawing: Drawing,
-    edit_deadline: Option<Instant>,
-    locked: bool,
+    session: Session,
     monitors: Vec<Monitor>,
     pointers: Vec<(WlSeat, WlPointer)>,
     compositor: CompositorState,
@@ -184,11 +183,8 @@ impl App {
         let lock_notification = lock_notifier.get_lock_notification(&qh, ());
 
         let app = Self {
-            settings,
             exit: false,
-            drawing: Drawing::default(),
-            edit_deadline: None,
-            locked: false,
+            session: Session::new(settings),
             monitors: Vec::new(),
             pointers: Vec::new(),
             compositor: CompositorState::bind(&globals, &qh)?,
@@ -248,8 +244,7 @@ impl App {
     }
 
     pub fn dispatch_timeout(&self) -> Option<Duration> {
-        self.edit_deadline
-            .map(|deadline| deadline.saturating_duration_since(Instant::now()))
+        self.session.edit_timeout(Instant::now())
     }
 
     pub fn update(&mut self, qh: &QueueHandle<Self>) -> Result<()> {
@@ -257,15 +252,18 @@ impl App {
             return Err(error);
         }
 
-        let now = Instant::now();
-        if self.edit_deadline.is_some_and(|deadline| now >= deadline) {
-            self.finish_edit_hold(now);
+        let edit = self.session.poll_edit(Instant::now());
+        if edit.stopped_draw {
+            self.drop_input_surfaces();
+        }
+        if edit.changed {
+            self.mark_dirty(DirtyScreens::All);
         }
 
         for index in 0..self.monitors.len() {
             let mon = &self.monitors[index];
-            let input = self.drawing.active() && !self.locked;
-            let visible = !self.locked && self.drawing.visible(mon.screen());
+            let input = self.session.capture_active();
+            let visible = self.session.screen_visible(mon.screen());
 
             if input && mon.input.is_none() {
                 self.monitors[index].input = Some(self.overlay(&mon.output, true, qh)?);
@@ -315,7 +313,7 @@ impl App {
                 .context("tamanho inválido do buffer Wayland")?;
             paint::render(
                 &mut pixels,
-                &self.drawing,
+                self.session.drawing(),
                 mon.screen(),
                 Transform::from_scale(
                     pixel_width as f32 / width as f32,
@@ -333,40 +331,37 @@ impl App {
         Ok(())
     }
 
-    pub fn apply_settings(&mut self, settings: Settings) {
-        if self.settings.brush != settings.brush {
-            self.drawing.set_brush(settings.brush);
-            self.redraw();
+    pub fn handle_menu_command(
+        &mut self,
+        command: MenuCommand,
+        settings_path: &Path,
+    ) -> MenuResult {
+        let result = self.session.handle_menu_command(command, settings_path);
+        match &result {
+            MenuResult::Updated { redraw: true, .. } => self.mark_dirty(DirtyScreens::All),
+            MenuResult::Quit => self.exit = true,
+            MenuResult::Updated { redraw: false, .. } | MenuResult::SaveFailed(_) => {}
         }
-        self.settings = settings;
+        result
     }
 
-    fn redraw(&mut self) {
+    fn mark_dirty(&mut self, dirty: DirtyScreens) {
         for monitor in &mut self.monitors {
-            monitor.dirty = true;
+            monitor.dirty |= dirty.includes(monitor.screen());
+        }
+    }
+
+    fn drop_input_surfaces(&mut self) {
+        // Drop input surfaces before the next gesture so Wayland restores pointer focus.
+        for monitor in &mut self.monitors {
+            monitor.input = None;
         }
     }
 
     fn finish_hold(&mut self) {
-        if self.drawing.active() {
-            self.drawing.finish();
-            // Drop input surfaces before the next gesture so Wayland restores pointer focus.
-            for monitor in &mut self.monitors {
-                monitor.input = None;
-            }
-            self.redraw();
-        }
-    }
-
-    fn finish_edit_hold(&mut self, now: Instant) {
-        if let Some(deadline) = self.edit_deadline.take() {
-            if now < deadline {
-                self.drawing.undo();
-            } else {
-                self.finish_hold();
-                self.drawing.clear();
-            }
-            self.redraw();
+        if self.session.stop_draw() {
+            self.drop_input_surfaces();
+            self.mark_dirty(DirtyScreens::All);
         }
     }
 
@@ -418,27 +413,42 @@ impl Dispatch<HyprlandGlobalShortcutV1, Shortcut> for App {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if state.locked {
+        if state.session.locked() {
             return;
         }
         use hyprland_global_shortcut_v1::Event::{Pressed, Released};
         match (shortcut, event) {
-            (Shortcut::Draw, Pressed { .. }) => state.drawing.start(state.settings.brush),
+            (Shortcut::Draw, Pressed { .. }) => {
+                state.session.start_draw();
+            }
             (Shortcut::Draw, Released { .. }) => state.finish_hold(),
             (Shortcut::Stop, Pressed { .. } | Released { .. }) => {
-                state.finish_hold();
-                state.edit_deadline = None;
+                if state.session.cancel_shortcuts() {
+                    state.drop_input_surfaces();
+                    state.mark_dirty(DirtyScreens::All);
+                }
             }
             (Shortcut::OptionReleased, Pressed { .. } | Released { .. }) => {
-                state.finish_hold();
-                state.finish_edit_hold(Instant::now());
+                let edit = state.session.release_modifier(Instant::now());
+                if edit.stopped_draw {
+                    state.drop_input_surfaces();
+                }
+                if edit.changed {
+                    state.mark_dirty(DirtyScreens::All);
+                }
             }
             (Shortcut::Edit, Pressed { .. }) => {
-                state
-                    .edit_deadline
-                    .get_or_insert_with(|| Instant::now() + CLEAR_HOLD);
+                state.session.start_edit(Instant::now());
             }
-            (Shortcut::Edit, Released { .. }) => state.finish_edit_hold(Instant::now()),
+            (Shortcut::Edit, Released { .. }) => {
+                let edit = state.session.finish_edit(Instant::now());
+                if edit.stopped_draw {
+                    state.drop_input_surfaces();
+                }
+                if edit.changed {
+                    state.mark_dirty(DirtyScreens::All);
+                }
+            }
             _ => (),
         }
     }
@@ -456,11 +466,14 @@ impl Dispatch<HyprlandLockNotificationV1, ()> for App {
         use hyprland_lock_notification_v1::Event::{Locked, Unlocked};
         match event {
             Locked => {
-                state.finish_hold();
-                state.edit_deadline = None;
-                state.locked = true;
+                if state.session.set_locked(true) {
+                    state.drop_input_surfaces();
+                    state.mark_dirty(DirtyScreens::All);
+                }
             }
-            Unlocked => state.locked = false,
+            Unlocked => {
+                state.session.set_locked(false);
+            }
             _ => (),
         }
     }
@@ -551,7 +564,7 @@ impl PointerHandler for App {
     ) {
         const BTN_LEFT: u32 = 0x110;
 
-        if !self.drawing.active() {
+        if !self.session.capture_active() {
             return;
         }
         for event in events {
@@ -563,37 +576,32 @@ impl PointerHandler for App {
                 continue;
             };
             let point = Point(event.position.0 as f32, event.position.1 as f32);
-            let previous = self.drawing.pointer_screen();
-            match event.kind {
+            let dirty = match event.kind {
                 PointerEventKind::Enter { serial } => {
                     pointer.set_cursor(serial, None, 0, 0);
                     let (screen, point) = self.pointer_location(mon, point);
-                    self.drawing.enter(screen, point);
+                    self.session.pointer_enter(screen, point)
                 }
                 PointerEventKind::Motion { .. } => {
                     let (screen, point) = self.pointer_location(mon, point);
-                    self.drawing.motion(screen, point);
+                    self.session.pointer_move(screen, point)
                 }
-                PointerEventKind::Leave { .. } => self.drawing.leave(),
+                PointerEventKind::Leave { .. } => self.session.pointer_leave(),
                 PointerEventKind::Press {
                     button: BTN_LEFT, ..
                 } => {
-                    self.drawing.draw_button(true);
+                    self.session.draw_button(true);
                     continue;
                 }
                 PointerEventKind::Release {
                     button: BTN_LEFT, ..
                 } => {
-                    self.drawing.draw_button(false);
+                    self.session.draw_button(false);
                     continue;
                 }
                 _ => continue,
-            }
-            let current = self.drawing.pointer_screen();
-            for mon in &mut self.monitors {
-                let screen = Some(mon.screen());
-                mon.dirty |= previous == screen || current == screen;
-            }
+            };
+            self.mark_dirty(dirty);
         }
     }
 }
@@ -666,10 +674,11 @@ impl OutputHandler for App {
     }
 
     fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, output: WlOutput) {
-        self.finish_hold();
-        self.drawing.remove_screen(output.id().protocol_id());
+        if self.session.remove_screen(output.id().protocol_id()) {
+            self.drop_input_surfaces();
+        }
         self.monitors.retain(|mon| mon.output != output);
-        self.redraw();
+        self.mark_dirty(DirtyScreens::All);
     }
 }
 

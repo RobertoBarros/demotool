@@ -6,7 +6,6 @@ use std::{
     cell::RefCell,
     env,
     ffi::c_void,
-    fs::{self, OpenOptions},
     path::PathBuf,
     process::Command as Process,
     ptr::{self, NonNull},
@@ -31,10 +30,13 @@ use objc2_foundation::{
     NSObjectProtocol, NSRunLoop, NSRunLoopCommonModes, NSString, NSTimer, NSURL,
 };
 
-use crate::{
-    drawing::{BrushSize, Color, Drawing},
+use demotool::core::{
+    app::{DirtyScreens, MenuCommand, MenuResult, Session},
+    drawing::{BrushSize, Color},
     settings::Settings,
 };
+
+use crate::platform::{InstanceLock, unix_config_path};
 
 use self::{
     input::{
@@ -45,38 +47,37 @@ use self::{
     tray::TrayMenu,
 };
 
-const CLEAR_HOLD: Duration = Duration::from_millis(500);
+pub const HELP_TEXT: &str = "demotool [--autostart]\n\nSegure Ctrl + S para apontar e arraste com o botão esquerdo para desenhar.\nToque Ctrl + X para desfazer. Segure por meio segundo para apagar tudo.";
+
 const FRAME_INTERVAL: Duration = Duration::from_millis(8);
 const ACCESSIBILITY_POLL: f64 = 1.0;
 
+pub fn config_path() -> Result<PathBuf> {
+    unix_config_path()
+}
+
 struct AppState {
     settings_path: PathBuf,
-    settings: Settings,
-    drawing: Drawing,
+    session: Session,
     input: InputState,
     cursor: CursorGuard,
     overlays: OverlayManager,
     tray: TrayMenu,
     event_tap: Option<EventTap>,
-    edit_deadline: Option<Instant>,
     edit_timer: Option<Retained<NSTimer>>,
     render_timer: Option<Retained<NSTimer>>,
     accessibility_timer: Option<Retained<NSTimer>>,
     last_render: Instant,
-    locked: bool,
 }
 
 impl AppState {
     fn finish_hold(&mut self) -> bool {
-        if self.drawing.active() {
-            self.drawing.finish();
-            self.cursor.set_hidden(false);
-            self.overlays.mark_all_dirty();
-            true
-        } else {
-            self.cursor.set_hidden(false);
-            false
+        let stopped = self.session.stop_draw();
+        self.cursor.set_hidden(false);
+        if stopped {
+            self.overlays.mark_dirty(DirtyScreens::All);
         }
+        stopped
     }
 
     fn cancel_edit_timer(&mut self) {
@@ -87,30 +88,25 @@ impl AppState {
 
     fn finish_edit_hold(&mut self, now: Instant) -> bool {
         self.cancel_edit_timer();
-        if let Some(deadline) = self.edit_deadline.take() {
-            if now < deadline {
-                self.drawing.undo();
-            } else {
-                self.finish_hold();
-                self.drawing.clear();
-            }
-            self.overlays.mark_all_dirty();
-            true
-        } else {
-            false
+        let outcome = self.session.finish_edit(now);
+        if outcome.stopped_draw {
+            self.cursor.set_hidden(false);
         }
+        if outcome.changed {
+            self.overlays.mark_dirty(DirtyScreens::All);
+        }
+        outcome.changed
     }
 
-    fn apply_settings(&mut self, settings: Settings) -> bool {
-        let mut needs_redraw = false;
-        if self.settings.brush != settings.brush {
-            self.drawing.set_brush(settings.brush);
-            self.overlays.mark_all_dirty();
-            needs_redraw = true;
+    fn poll_edit_hold(&mut self, now: Instant) -> bool {
+        let outcome = self.session.poll_edit(now);
+        if outcome.stopped_draw {
+            self.cursor.set_hidden(false);
         }
-        self.settings = settings;
-        self.tray.apply_settings(settings);
-        needs_redraw
+        if outcome.changed {
+            self.overlays.mark_dirty(DirtyScreens::All);
+        }
+        outcome.changed
     }
 
     fn shutdown(&mut self) {
@@ -123,7 +119,7 @@ impl AppState {
             timer.invalidate();
         }
         self.event_tap = None;
-        self.overlays.flush(&self.drawing, true);
+        self.overlays.hide_all();
     }
 }
 
@@ -166,19 +162,16 @@ define_class!(
 
             *self.ivars().state.borrow_mut() = Some(AppState {
                 settings_path,
-                settings,
-                drawing: Drawing::default(),
+                session: Session::new(settings),
                 input: InputState::default(),
                 cursor: CursorGuard::default(),
                 overlays,
                 tray,
                 event_tap,
-                edit_deadline: None,
                 edit_timer: None,
                 render_timer: None,
                 accessibility_timer: None,
                 last_render: Instant::now() - FRAME_INTERVAL,
-                locked: false,
             });
 
             if needs_accessibility {
@@ -261,7 +254,7 @@ define_class!(
         fn select_color(&self, sender: &NSMenuItem) {
             let index = sender.tag();
             if let Some(&color) = usize::try_from(index).ok().and_then(|i| Color::ALL.get(i)) {
-                self.update_settings(|settings| settings.brush.color = color);
+                self.handle_menu_command(MenuCommand::Color(color));
             }
         }
 
@@ -272,13 +265,13 @@ define_class!(
                 .ok()
                 .and_then(|i| BrushSize::ALL.get(i))
             {
-                self.update_settings(|settings| settings.brush.size = size);
+                self.handle_menu_command(MenuCommand::BrushSize(size));
             }
         }
 
         #[unsafe(method(toggleAutostart:))]
         fn toggle_autostart(&self, _sender: &AnyObject) {
-            self.update_settings(|settings| settings.autostart = !settings.autostart);
+            self.handle_menu_command(MenuCommand::ToggleAutostart);
         }
 
         #[unsafe(method(openAccessibility:))]
@@ -293,8 +286,7 @@ define_class!(
 
         #[unsafe(method(quitApp:))]
         fn quit_app(&self, _sender: &AnyObject) {
-            let mtm = MainThreadMarker::from(self);
-            NSApplication::sharedApplication(mtm).terminate(None);
+            self.handle_menu_command(MenuCommand::Quit);
         }
 
         #[unsafe(method(renderTick:))]
@@ -306,7 +298,7 @@ define_class!(
                 return;
             };
             state.render_timer = None;
-            state.overlays.flush(&state.drawing, state.locked);
+            state.overlays.flush(&state.session);
             state.last_render = Instant::now();
         }
 
@@ -321,11 +313,7 @@ define_class!(
                     return;
                 };
                 state.edit_timer = None;
-                if state.edit_deadline.is_some_and(|deadline| now >= deadline) {
-                    state.finish_edit_hold(now)
-                } else {
-                    false
-                }
+                state.poll_edit_hold(now)
             };
             if needs_render {
                 self.flush_now();
@@ -366,8 +354,10 @@ define_class!(
                     return;
                 };
                 state.finish_hold();
-                state.overlays.sync_screens(mtm, &mut state.drawing);
-                state.overlays.mark_all_dirty();
+                for screen in state.overlays.sync_screens(mtm) {
+                    state.session.remove_screen(screen);
+                }
+                state.overlays.mark_dirty(DirtyScreens::All);
             }
             self.flush_now();
         }
@@ -381,11 +371,10 @@ define_class!(
                 let Some(state) = guard.as_mut() else {
                     return;
                 };
-                state.finish_hold();
+                state.session.set_locked(true);
+                state.cursor.set_hidden(false);
                 state.cancel_edit_timer();
-                state.edit_deadline = None;
                 state.input.reset();
-                state.locked = true;
             }
             self.flush_now();
         }
@@ -399,8 +388,8 @@ define_class!(
                 let Some(state) = guard.as_mut() else {
                     return;
                 };
-                state.locked = false;
-                state.overlays.mark_all_dirty();
+                state.session.set_locked(false);
+                state.overlays.mark_dirty(DirtyScreens::All);
             }
             self.flush_now();
         }
@@ -416,36 +405,35 @@ impl Controller {
         unsafe { msg_send![super(this), init] }
     }
 
-    fn update_settings(&self, mutate: impl FnOnce(&mut Settings)) {
-        let (path, mut settings) = {
-            let Ok(guard) = self.ivars().state.try_borrow() else {
+    fn handle_menu_command(&self, command: MenuCommand) {
+        let result = {
+            let Ok(mut guard) = self.ivars().state.try_borrow_mut() else {
                 return;
             };
-            let Some(state) = guard.as_ref() else {
+            let Some(state) = guard.as_mut() else {
                 return;
             };
-            (state.settings_path.clone(), state.settings)
-        };
-        mutate(&mut settings);
-        match settings.save(&path) {
-            Ok(()) => {
-                let needs_render = {
-                    let Ok(mut guard) = self.ivars().state.try_borrow_mut() else {
-                        return;
-                    };
-                    let Some(state) = guard.as_mut() else {
-                        return;
-                    };
-                    state.apply_settings(settings)
-                };
-                if needs_render {
-                    self.flush_now();
+            let result = state
+                .session
+                .handle_menu_command(command, &state.settings_path);
+            if let MenuResult::Updated { settings, redraw } = &result {
+                state.tray.apply_settings(*settings);
+                if *redraw {
+                    state.overlays.mark_dirty(DirtyScreens::All);
                 }
             }
-            Err(error) => {
-                let message = format!("Não foi possível salvar as preferências. {error:#}");
+            result
+        };
+        match result {
+            MenuResult::Updated { redraw: true, .. } => self.flush_now(),
+            MenuResult::Updated { redraw: false, .. } => {}
+            MenuResult::SaveFailed(message) => {
                 eprintln!("demotool: {message}");
                 notify_error(message);
+            }
+            MenuResult::Quit => {
+                let mtm = MainThreadMarker::from(self);
+                NSApplication::sharedApplication(mtm).terminate(None);
             }
         }
     }
@@ -460,7 +448,7 @@ impl Controller {
         if let Some(timer) = state.render_timer.take() {
             timer.invalidate();
         }
-        state.overlays.flush(&state.drawing, state.locked);
+        state.overlays.flush(&state.session);
         state.last_render = Instant::now();
     }
 
@@ -497,9 +485,21 @@ impl Controller {
     }
 
     fn schedule_edit_timer(&self) {
+        let delay = {
+            let Ok(guard) = self.ivars().state.try_borrow() else {
+                return;
+            };
+            let Some(state) = guard.as_ref() else {
+                return;
+            };
+            let Some(delay) = state.session.edit_timeout(Instant::now()) else {
+                return;
+            };
+            delay
+        };
         let timer = unsafe {
             NSTimer::timerWithTimeInterval_target_selector_userInfo_repeats(
-                CLEAR_HOLD.as_secs_f64(),
+                delay.as_secs_f64(),
                 self,
                 sel!(editTimerFired:),
                 None,
@@ -559,20 +559,17 @@ impl Controller {
 
             let flags = CGEvent::flags(Some(unsafe { event.as_ref() })).0;
             let now = Instant::now();
-            let active = state.drawing.active();
+            let active = state.session.capture_active();
+            let locked = state.session.locked();
             let outcome = match event_type {
-                CGEventType::FlagsChanged => {
-                    state.input.handle_flags_changed(flags, now, state.locked)
-                }
+                CGEventType::FlagsChanged => state.input.handle_flags_changed(flags, now, locked),
                 CGEventType::KeyDown => {
                     let keycode = event_keycode(event);
-                    state
-                        .input
-                        .handle_key_down(keycode, flags, now, state.locked)
+                    state.input.handle_key_down(keycode, flags, now, locked)
                 }
                 CGEventType::KeyUp => {
                     let keycode = event_keycode(event);
-                    state.input.handle_key_up(keycode, state.locked)
+                    state.input.handle_key_up(keycode, locked)
                 }
                 CGEventType::LeftMouseDown => {
                     let location = CGEvent::location(Some(unsafe { event.as_ref() }));
@@ -602,13 +599,14 @@ impl Controller {
             match outcome.action {
                 InputAction::None => {}
                 InputAction::StartDraw => {
-                    state.drawing.start(state.settings.brush);
-                    state.cursor.set_hidden(true);
-                    if let Some(loc) = current_pointer_location() {
-                        if let Some((screen, point)) = state.overlays.locate(loc) {
-                            state.drawing.enter(screen, point);
-                            state.overlays.mark_dirty_screens(None, Some(screen));
-                            schedule_render = true;
+                    if state.session.start_draw() {
+                        state.cursor.set_hidden(true);
+                        if let Some(loc) = current_pointer_location() {
+                            if let Some((screen, point)) = state.overlays.locate(loc) {
+                                let dirty = state.session.pointer_enter(screen, point);
+                                state.overlays.mark_dirty(dirty);
+                                schedule_render = true;
+                            }
                         }
                     }
                 }
@@ -616,8 +614,7 @@ impl Controller {
                     schedule_render = state.finish_hold();
                 }
                 InputAction::StartEdit => {
-                    if state.edit_deadline.is_none() {
-                        state.edit_deadline = Some(Instant::now() + CLEAR_HOLD);
+                    if state.session.start_edit(Instant::now()).is_some() {
                         schedule_edit = true;
                     }
                 }
@@ -625,37 +622,26 @@ impl Controller {
                     schedule_render = state.finish_edit_hold(Instant::now());
                 }
                 InputAction::ControlReleased => {
-                    let a = state.finish_hold();
-                    let b = state.finish_edit_hold(Instant::now());
-                    schedule_render = a || b;
+                    state.cancel_edit_timer();
+                    let edit = state.session.release_modifier(Instant::now());
+                    if edit.stopped_draw {
+                        state.cursor.set_hidden(false);
+                    }
+                    if edit.changed {
+                        state.overlays.mark_dirty(DirtyScreens::All);
+                        schedule_render = true;
+                    }
                 }
                 InputAction::MouseButton { pressed, location } => {
-                    let previous = state.drawing.pointer_screen();
-                    if let Some((screen, point)) = state.overlays.locate(location) {
-                        if previous.is_none() {
-                            state.drawing.enter(screen, point);
-                        } else {
-                            state.drawing.motion(screen, point);
-                        }
-                    }
-                    state.drawing.draw_button(pressed);
-                    let current = state.drawing.pointer_screen();
-                    state.overlays.mark_dirty_screens(previous, current);
+                    let located = state.overlays.locate(location);
+                    let dirty = state.session.pointer_button_at(pressed, located);
+                    state.overlays.mark_dirty(dirty);
                     schedule_render = true;
                 }
                 InputAction::MouseMove(location) => {
-                    let previous = state.drawing.pointer_screen();
-                    if let Some((screen, point)) = state.overlays.locate(location) {
-                        if previous.is_none() {
-                            state.drawing.enter(screen, point);
-                        } else {
-                            state.drawing.motion(screen, point);
-                        }
-                    } else {
-                        state.drawing.leave();
-                    }
-                    let current = state.drawing.pointer_screen();
-                    state.overlays.mark_dirty_screens(previous, current);
+                    let located = state.overlays.locate(location);
+                    let dirty = state.session.pointer_move_at(located);
+                    state.overlays.mark_dirty(dirty);
                     schedule_render = true;
                 }
             }
@@ -704,21 +690,9 @@ fn notify_error(message: String) {
 }
 
 pub fn run(settings_path: PathBuf, settings: Settings) -> Result<()> {
-    let lock_file_path = lock_path()?;
-    if let Some(parent) = lock_file_path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let _lock = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(lock_file_path)?;
-    match _lock.try_lock() {
-        Ok(()) => (),
-        Err(std::fs::TryLockError::WouldBlock) => return Ok(()),
-        Err(error) => return Err(error).context("não foi possível bloquear a instância"),
-    }
+    let Some(_lock) = InstanceLock::acquire(&lock_path()?)? else {
+        return Ok(());
+    };
 
     let mtm = MainThreadMarker::new().context("macOS requer execução na thread principal")?;
     let app = NSApplication::sharedApplication(mtm);

@@ -4,10 +4,10 @@ use objc2_app_kit::{
     NSStatusItem, NSVariableStatusItemLength,
 };
 use objc2_foundation::{NSData, NSSize, NSString};
-use tiny_skia::{Pixmap, Transform};
 
-use crate::{
-    drawing::{Brush, BrushSize, Color, Point},
+use demotool::core::{
+    app::{APP_NAME, menu},
+    drawing::{BrushSize, Color},
     paint,
     settings::Settings,
 };
@@ -29,16 +29,16 @@ impl TrayMenu {
         needs_accessibility: bool,
     ) -> Self {
         let status_item = NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
-        status_item.setAutosaveName(Some(&NSString::from_str("demotool")));
+        status_item.setAutosaveName(Some(&NSString::from_str(APP_NAME)));
         status_item.setVisible(true);
         if let Some(button) = status_item.button(mtm) {
             if let Some(icon) = render_status_icon() {
                 button.setImage(Some(&icon));
             }
-            button.setToolTip(Some(&NSString::from_str("demotool")));
+            button.setToolTip(Some(&NSString::from_str(APP_NAME)));
         }
 
-        let menu = NSMenu::initWithTitle(mtm.alloc(), &NSString::from_str("demotool"));
+        let menu_bar = NSMenu::initWithTitle(mtm.alloc(), &NSString::from_str(APP_NAME));
 
         let accessibility_item = unsafe {
             NSMenuItem::initWithTitle_action_keyEquivalent(
@@ -52,21 +52,21 @@ impl TrayMenu {
             accessibility_item.setTarget(Some(target));
         }
         accessibility_item.setHidden(!needs_accessibility);
-        menu.addItem(&accessibility_item);
+        menu_bar.addItem(&accessibility_item);
 
         let accessibility_separator = NSMenuItem::separatorItem(mtm);
         accessibility_separator.setHidden(!needs_accessibility);
-        menu.addItem(&accessibility_separator);
+        menu_bar.addItem(&accessibility_separator);
 
         let color_parent = unsafe {
             NSMenuItem::initWithTitle_action_keyEquivalent(
                 mtm.alloc(),
-                &NSString::from_str("Cor do pincel"),
+                &NSString::from_str(menu::BRUSH_COLOR),
                 None,
                 &NSString::from_str(""),
             )
         };
-        let color_menu = NSMenu::initWithTitle(mtm.alloc(), &NSString::from_str("Cor do pincel"));
+        let color_menu = NSMenu::initWithTitle(mtm.alloc(), &NSString::from_str(menu::BRUSH_COLOR));
         let mut color_items = Vec::with_capacity(Color::ALL.len());
         for (index, &color) in Color::ALL.iter().enumerate() {
             let item = unsafe {
@@ -88,21 +88,20 @@ impl TrayMenu {
             color_items.push(item);
         }
         color_parent.setSubmenu(Some(&color_menu));
-        menu.addItem(&color_parent);
+        menu_bar.addItem(&color_parent);
 
         let size_parent = unsafe {
             NSMenuItem::initWithTitle_action_keyEquivalent(
                 mtm.alloc(),
-                &NSString::from_str("Espessura do pincel"),
+                &NSString::from_str(menu::BRUSH_SIZE),
                 None,
                 &NSString::from_str(""),
             )
         };
-        let size_menu =
-            NSMenu::initWithTitle(mtm.alloc(), &NSString::from_str("Espessura do pincel"));
+        let size_menu = NSMenu::initWithTitle(mtm.alloc(), &NSString::from_str(menu::BRUSH_SIZE));
         let mut size_items = Vec::with_capacity(BrushSize::ALL.len());
         for (index, &size) in BrushSize::ALL.iter().enumerate() {
-            let label = format!("{} px", size.width());
+            let label = menu::brush_size_label(size);
             let item = unsafe {
                 NSMenuItem::initWithTitle_action_keyEquivalent(
                     mtm.alloc(),
@@ -119,12 +118,12 @@ impl TrayMenu {
             size_items.push(item);
         }
         size_parent.setSubmenu(Some(&size_menu));
-        menu.addItem(&size_parent);
+        menu_bar.addItem(&size_parent);
 
         let autostart_item = unsafe {
             NSMenuItem::initWithTitle_action_keyEquivalent(
                 mtm.alloc(),
-                &NSString::from_str("Iniciar automaticamente"),
+                &NSString::from_str(menu::AUTOSTART),
                 Some(sel!(toggleAutostart:)),
                 &NSString::from_str(""),
             )
@@ -132,14 +131,14 @@ impl TrayMenu {
         unsafe {
             autostart_item.setTarget(Some(target));
         }
-        menu.addItem(&autostart_item);
+        menu_bar.addItem(&autostart_item);
 
-        menu.addItem(&NSMenuItem::separatorItem(mtm));
+        menu_bar.addItem(&NSMenuItem::separatorItem(mtm));
 
         let quit_item = unsafe {
             NSMenuItem::initWithTitle_action_keyEquivalent(
                 mtm.alloc(),
-                &NSString::from_str("Encerrar"),
+                &NSString::from_str(menu::QUIT),
                 Some(sel!(quitApp:)),
                 &NSString::from_str(""),
             )
@@ -147,9 +146,9 @@ impl TrayMenu {
         unsafe {
             quit_item.setTarget(Some(target));
         }
-        menu.addItem(&quit_item);
+        menu_bar.addItem(&quit_item);
 
-        status_item.setMenu(Some(&menu));
+        status_item.setMenu(Some(&menu_bar));
 
         let tray = Self {
             _status_item: status_item,
@@ -202,30 +201,11 @@ fn png_to_image(png: &[u8], point_size: f64) -> Option<Retained<NSImage>> {
 }
 
 fn render_status_icon() -> Option<Retained<NSImage>> {
-    let mut pixmap = Pixmap::new(32, 32)?;
-    paint::dot(
-        &mut pixmap.as_mut(),
-        Point(8.0, 8.0),
-        Brush::default(),
-        Transform::from_scale(2.0, 2.0),
-        false,
-    );
-    let png = pixmap.encode_png().ok()?;
+    let png = paint::status_icon().encode_png().ok()?;
     png_to_image(&png, 16.0)
 }
 
 fn render_swatch_icon(color: Color) -> Option<Retained<NSImage>> {
-    let mut pixmap = Pixmap::new(40, 40)?;
-    paint::dot(
-        &mut pixmap.as_mut(),
-        Point(10.0, 10.0),
-        Brush {
-            color,
-            ..Brush::default()
-        },
-        Transform::from_scale(2.0, 2.0),
-        false,
-    );
-    let png = pixmap.encode_png().ok()?;
+    let png = paint::swatch_icon(color, 40, 2.0).encode_png().ok()?;
     png_to_image(&png, 16.0)
 }

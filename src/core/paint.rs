@@ -1,6 +1,8 @@
-use tiny_skia::{LineCap, LineJoin, Paint, Path, PathBuilder, PixmapMut, Stroke, Transform};
+use tiny_skia::{
+    LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, PixmapMut, Stroke, Transform,
+};
 
-use crate::drawing::{Brush, Drawing, Point, Screen};
+use crate::core::drawing::{Brush, Color, Drawing, Point, Screen};
 
 const DARK: [u8; 3] = [18, 18, 18];
 const LIGHT: [u8; 3] = [250, 250, 250];
@@ -189,11 +191,38 @@ pub fn render(pixels: &mut PixmapMut<'_>, drawing: &Drawing, screen: Screen, tra
     }
 }
 
+pub fn status_icon() -> Pixmap {
+    let mut pixmap = Pixmap::new(32, 32).expect("fixed icon size");
+    dot(
+        &mut pixmap.as_mut(),
+        Point(8.0, 8.0),
+        Brush::default(),
+        Transform::from_scale(2.0, 2.0),
+        false,
+    );
+    pixmap
+}
+
+pub fn swatch_icon(color: Color, size: u32, scale: f32) -> Pixmap {
+    let mut pixmap = Pixmap::new(size, size).expect("fixed icon size");
+    let center = size as f32 / (2.0 * scale);
+    dot(
+        &mut pixmap.as_mut(),
+        Point(center, center),
+        Brush {
+            color,
+            ..Brush::default()
+        },
+        Transform::from_scale(scale, scale),
+        false,
+    );
+    pixmap
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::drawing::{BrushSize, Color};
-    use tiny_skia::Pixmap;
+    use crate::core::drawing::{BrushSize, Color};
 
     #[test]
     fn moving_the_tip_does_not_shift_earlier_parts_of_the_stroke() {
