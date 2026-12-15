@@ -1,46 +1,30 @@
 mod drawing;
+#[cfg(target_os = "macos")]
+mod macos;
 mod paint;
 mod settings;
+#[cfg(target_os = "linux")]
 mod tray;
+#[cfg(target_os = "linux")]
 mod wayland;
 
-use std::{
-    env,
-    fs::OpenOptions,
-    path::PathBuf,
-    process::{Command as Process, ExitCode},
-};
+use std::{env, process::ExitCode};
 
-use anyhow::{Context, Result, bail};
-use calloop::{EventLoop, channel};
-use calloop_wayland_source::WaylandSource;
-use ksni::blocking::TrayMethods;
-use wayland_client::Connection;
+use anyhow::{Result, bail};
 
 use settings::Settings;
-use tray::{Command, DemoTray};
 
-fn run() -> Result<()> {
-    let auto = match env::args().skip(1).collect::<Vec<_>>().as_slice() {
-        [] => false,
-        [arg] if arg == "--autostart" => true,
-        [arg] if arg == "--help" || arg == "-h" => {
-            println!(
-                "demotool [--autostart]\n\nSegure Option esquerdo + Q para apontar e arraste com o botão esquerdo para desenhar.\nToque Option esquerdo + ` (à esquerda do 1) para desfazer. Segure por meio segundo para apagar tudo."
-            );
-            return Ok(());
-        }
-        [arg] if arg == "--version" => {
-            println!("demotool {}", env!("CARGO_PKG_VERSION"));
-            return Ok(());
-        }
-        _ => bail!("argumento inválido. Consulte demotool --help"),
-    };
-    let path = Settings::path()?;
-    let settings = Settings::load(&path)?;
-    if auto && !settings.autostart {
-        return Ok(());
-    }
+#[cfg(target_os = "linux")]
+fn run_platform(path: std::path::PathBuf, settings: Settings) -> Result<()> {
+    use std::{fs::OpenOptions, path::PathBuf, process::Command as Process};
+
+    use anyhow::Context;
+    use calloop::{EventLoop, channel};
+    use calloop_wayland_source::WaylandSource;
+    use ksni::blocking::TrayMethods;
+    use wayland_client::Connection;
+
+    use tray::{Command, DemoTray};
 
     let runtime =
         PathBuf::from(env::var_os("XDG_RUNTIME_DIR").context("XDG_RUNTIME_DIR indisponível")?);
@@ -117,6 +101,46 @@ fn run() -> Result<()> {
     drop(app);
     tray.shutdown().wait();
     Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn run_platform(path: std::path::PathBuf, settings: Settings) -> Result<()> {
+    macos::run(path, settings)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn run_platform(_path: std::path::PathBuf, _settings: Settings) -> Result<()> {
+    bail!("sistema operacional não suportado")
+}
+
+fn run() -> Result<()> {
+    let auto = match env::args().skip(1).collect::<Vec<_>>().as_slice() {
+        [] => false,
+        [arg] if arg == "--autostart" => true,
+        [arg] if arg == "--help" || arg == "-h" => {
+            #[cfg(target_os = "macos")]
+            println!(
+                "demotool [--autostart]\n\nSegure Ctrl + S para apontar e arraste com o botão esquerdo para desenhar.\nToque Ctrl + X para desfazer. Segure por meio segundo para apagar tudo."
+            );
+            #[cfg(not(target_os = "macos"))]
+            println!(
+                "demotool [--autostart]\n\nSegure Option esquerdo + Q para apontar e arraste com o botão esquerdo para desenhar.\nToque Option esquerdo + ` (à esquerda do 1) para desfazer. Segure por meio segundo para apagar tudo."
+            );
+            return Ok(());
+        }
+        [arg] if arg == "--version" => {
+            println!("demotool {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        _ => bail!("argumento inválido. Consulte demotool --help"),
+    };
+    let path = Settings::path()?;
+    let settings = Settings::load(&path)?;
+    if auto && !settings.autostart {
+        return Ok(());
+    }
+
+    run_platform(path, settings)
 }
 
 fn main() -> ExitCode {
