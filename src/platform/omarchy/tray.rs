@@ -3,61 +3,35 @@ use ksni::{
     Icon, Tray,
     menu::{CheckmarkItem, MenuItem, RadioGroup, RadioItem, StandardItem, SubMenu},
 };
-use tiny_skia::{Pixmap, Transform};
 
-use crate::{
-    drawing::{Brush, BrushSize, Color, Point},
+use demotool::core::{
+    app::{APP_NAME, MenuCommand, menu},
+    drawing::{BrushSize, Color},
     paint,
     settings::Settings,
 };
 
-pub enum Command {
-    Color(Color),
-    BrushSize(BrushSize),
-    Autostart,
-    Quit,
-}
-
 pub struct DemoTray {
     settings: Settings,
-    sender: Sender<Command>,
+    sender: Sender<MenuCommand>,
     swatches: Vec<RadioItem>,
     icon: Vec<u8>,
     layout_marker: bool,
 }
 
 impl DemoTray {
-    pub fn new(settings: Settings, sender: Sender<Command>) -> Self {
+    pub fn new(settings: Settings, sender: Sender<MenuCommand>) -> Self {
         let swatches = Color::ALL
             .iter()
-            .map(|&color| {
-                let mut pixmap = Pixmap::new(20, 20).expect("fixed icon size");
-                paint::dot(
-                    &mut pixmap.as_mut(),
-                    Point(10.0, 10.0),
-                    Brush {
-                        color,
-                        ..Brush::default()
-                    },
-                    Transform::identity(),
-                    false,
-                );
-                RadioItem {
-                    label: color.swatch().0.into(),
-                    icon_data: pixmap.encode_png().unwrap_or_default(),
-                    ..RadioItem::default()
-                }
+            .map(|&color| RadioItem {
+                label: color.swatch().0.into(),
+                icon_data: paint::swatch_icon(color, 20, 1.0)
+                    .encode_png()
+                    .unwrap_or_default(),
+                ..RadioItem::default()
             })
             .collect();
-        let mut pixmap = Pixmap::new(32, 32).expect("fixed icon size");
-        paint::dot(
-            &mut pixmap.as_mut(),
-            Point(8.0, 8.0),
-            Brush::default(),
-            Transform::from_scale(2.0, 2.0),
-            false,
-        );
-        let icon = pixmap
+        let icon = paint::status_icon()
             .pixels()
             .iter()
             .flat_map(|pixel| {
@@ -86,11 +60,11 @@ impl Tray for DemoTray {
     const MENU_ON_ACTIVATE: bool = true;
 
     fn id(&self) -> String {
-        "demotool".into()
+        APP_NAME.into()
     }
 
     fn title(&self) -> String {
-        "demotool".into()
+        APP_NAME.into()
     }
 
     fn icon_pixmap(&self) -> Vec<Icon> {
@@ -115,7 +89,7 @@ impl Tray for DemoTray {
                 selected,
                 options: self.swatches.clone(),
                 select: Box::new(|tray: &mut Self, index| {
-                    let _ = tray.sender.send(Command::Color(Color::ALL[index]));
+                    let _ = tray.sender.send(MenuCommand::Color(Color::ALL[index]));
                 }),
             }
             .into(),
@@ -133,25 +107,27 @@ impl Tray for DemoTray {
         }
         vec![
             SubMenu {
-                label: "Cor do pincel".into(),
+                label: menu::BRUSH_COLOR.into(),
                 submenu: palette,
                 ..SubMenu::default()
             }
             .into(),
             SubMenu {
-                label: "Espessura do pincel".into(),
+                label: menu::BRUSH_SIZE.into(),
                 submenu: vec![
                     RadioGroup {
                         selected: selected_size,
                         options: BrushSize::ALL
                             .iter()
-                            .map(|size| RadioItem {
-                                label: format!("{} px", size.width()),
+                            .map(|&size| RadioItem {
+                                label: menu::brush_size_label(size),
                                 ..RadioItem::default()
                             })
                             .collect(),
                         select: Box::new(|tray: &mut Self, index| {
-                            let _ = tray.sender.send(Command::BrushSize(BrushSize::ALL[index]));
+                            let _ = tray
+                                .sender
+                                .send(MenuCommand::BrushSize(BrushSize::ALL[index]));
                         }),
                     }
                     .into(),
@@ -160,19 +136,19 @@ impl Tray for DemoTray {
             }
             .into(),
             CheckmarkItem {
-                label: "Iniciar automaticamente".into(),
+                label: menu::AUTOSTART.into(),
                 checked: self.settings.autostart,
                 activate: Box::new(|tray: &mut Self| {
-                    let _ = tray.sender.send(Command::Autostart);
+                    let _ = tray.sender.send(MenuCommand::ToggleAutostart);
                 }),
                 ..CheckmarkItem::default()
             }
             .into(),
             MenuItem::Separator,
             StandardItem {
-                label: "Encerrar".into(),
+                label: menu::QUIT.into(),
                 activate: Box::new(|tray: &mut Self| {
-                    let _ = tray.sender.send(Command::Quit);
+                    let _ = tray.sender.send(MenuCommand::Quit);
                 }),
                 ..StandardItem::default()
             }

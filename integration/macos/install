@@ -1,0 +1,103 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+project="$(cd -- "$(dirname -- "$0")/../.." && pwd)"
+
+bundle_id="com.robertobarros.demotool"
+app_bundle="$HOME/Applications/demotool.app"
+bin="$HOME/.local/bin/demotool"
+agent_plist="$HOME/Library/LaunchAgents/${bundle_id}.plist"
+version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$project/Cargo.toml" | head -n 1)"
+
+cargo build --manifest-path "$project/Cargo.toml" --target-dir "$project/target" --release --locked
+
+if pgrep -x demotool >/dev/null 2>&1; then
+  osascript -e 'tell application "demotool" to quit' >/dev/null 2>&1 || true
+  for _ in {1..20}; do
+    pgrep -x demotool >/dev/null 2>&1 || break
+    sleep 0.1
+  done
+  pkill -x demotool >/dev/null 2>&1 || true
+fi
+
+icon_tmp="$(mktemp -d)"
+trap 'rm -rf "$icon_tmp"' EXIT
+iconset="$icon_tmp/demotool.iconset"
+mkdir -p "$iconset"
+for size in 16 32 128 256 512; do
+  double=$((size * 2))
+  sips -s format png -z "$size" "$size" "$project/integration/demotool.svg" --out "$iconset/icon_${size}x${size}.png" >/dev/null
+  sips -s format png -z "$double" "$double" "$project/integration/demotool.svg" --out "$iconset/icon_${size}x${size}@2x.png" >/dev/null
+done
+iconutil -c icns "$iconset" -o "$icon_tmp/demotool.icns"
+
+mkdir -p "$app_bundle/Contents/MacOS" "$app_bundle/Contents/Resources" "$(dirname "$bin")" "$(dirname "$agent_plist")"
+install -m 755 "$project/target/release/demotool" "$app_bundle/Contents/MacOS/demotool"
+install -m 644 "$icon_tmp/demotool.icns" "$app_bundle/Contents/Resources/demotool.icns"
+
+cat > "$app_bundle/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleDevelopmentRegion</key>
+  <string>pt_BR</string>
+  <key>CFBundleDisplayName</key>
+  <string>demotool</string>
+  <key>CFBundleExecutable</key>
+  <string>demotool</string>
+  <key>CFBundleIconFile</key>
+  <string>demotool</string>
+  <key>CFBundleIdentifier</key>
+  <string>${bundle_id}</string>
+  <key>CFBundleInfoDictionaryVersion</key>
+  <string>6.0</string>
+  <key>CFBundleName</key>
+  <string>demotool</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleShortVersionString</key>
+  <string>${version}</string>
+  <key>CFBundleVersion</key>
+  <string>${version}</string>
+  <key>LSUIElement</key>
+  <true/>
+  <key>NSHighResolutionCapable</key>
+  <true/>
+</dict>
+</plist>
+PLIST
+
+sign_identity="${DEMOTOOL_SIGN_IDENTITY:-}"
+if [[ -z "$sign_identity" ]]; then
+  sign_identity="$(security find-identity -v -p codesigning 2>/dev/null | sed -En 's/.*"((Developer ID Application|Apple Development):[^"]*)".*/\1/p' | head -n 1 || true)"
+fi
+if [[ -z "$sign_identity" ]]; then
+  sign_identity="-"
+fi
+codesign --force --deep --sign "$sign_identity" "$app_bundle" >/dev/null 2>&1
+ln -sf "$app_bundle/Contents/MacOS/demotool" "$bin"
+
+cat > "$agent_plist" <<AGENT
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>${bundle_id}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>${app_bundle}/Contents/MacOS/demotool</string>
+    <string>--autostart</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>ProcessType</key>
+  <string>Interactive</string>
+</dict>
+</plist>
+AGENT
+
+open -a "$app_bundle"
+echo "demotool instalado em $app_bundle"
+echo "Se os atalhos globais ainda não estiverem ativos, conceda permissão de Acessibilidade para demotool em Ajustes do Sistema > Privacidade e Segurança > Acessibilidade."
